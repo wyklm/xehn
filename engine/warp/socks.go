@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	netstack "github.com/xhwarp/android-engine/warp/netstackx"
@@ -20,6 +21,25 @@ const (
 	defaultSocksPort   = 1080
 	socksTestingNote   = "For testing purposes ONLY."
 )
+
+// dialViaSOCKS 经一个本地 SOCKS5（订阅模式的 mihomo mixed-port）拨 TCP 地址。
+// 失败时把「节点不通」的原始错误原样带回 —— 订阅节点掉线是最常见的失败，
+// 包一层只会让用户看不出原因。
+func dialViaSOCKS(ctx context.Context, socksAddr, addr string, timeout time.Duration) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: timeout})
+	if err != nil {
+		return nil, err
+	}
+	if cd, ok := d.(proxy.ContextDialer); ok {
+		dctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return cd.DialContext(dctx, "tcp", addr)
+	}
+	return d.Dial("tcp", addr)
+}
 
 func fetchExit(ctx context.Context, tn tunnel, timeout time.Duration) (metaResult, bool) {
 	body, ok := tn.stack().fetch(ctx, timeout)
@@ -58,7 +78,10 @@ const (
 //   - 系统 VPN（fd 模式）：引擎进程不在 VPN 的例外列表里，普通 dial 会被系统路由
 //     进 tun，也就是走这条隧道。**不能** protect 这些 socket，否则会绕开隧道。
 type socksPath struct {
-	dial     func(ctx context.Context, network, addr string) (net.Conn, error)
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// dialUDP 是 UDP ASSOCIATE 用的上游拨号；nil = 这条会话不支持 UDP，
+	// 客户端来 ASSOCIATE 时直接拒绝（见 socks_udp.go）。
+	dialUDP  func(ctx context.Context, network, addr string) (net.Conn, error)
 	inTunnel bool
 	tnet     *netstack.Net
 	// hostResolveFirst 只给「订阅出口的内部桥」用：那条桥连的是**节点域名**，
@@ -70,8 +93,12 @@ type socksPath struct {
 
 func serveSOCKS(ctx context.Context, c net.Conn, path socksPath, rules *RuleSet) {
 	defer c.Close()
-	target, err := socksHandshake(c)
+	cmd, target, err := socksHandshake(c)
 	if err != nil {
+		return
+	}
+	if cmd == socksUDPAssociate {
+		serveSocksUDP(ctx, c, path, rules)
 		return
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, socksDialTimeout)
@@ -155,9 +182,17 @@ func pipeBoth(a, b net.Conn) {
 	copyStream(a, b)
 }
 
+var socksCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 256<<10)
+		return &b
+	},
+}
+
 func copyStream(dst, src net.Conn) {
-	buf := make([]byte, 128<<10)
-	_, _ = io.CopyBuffer(dst, src, buf)
+	bp := socksCopyBufPool.Get().(*[]byte)
+	defer socksCopyBufPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
 }
 
 // dialDirect 用本机网络（不进隧道）连目标并把两条连接对接起来。
@@ -217,44 +252,48 @@ func resolveInTunnel(ctx context.Context, tnet *netstack.Net, target string) (st
 	return net.JoinHostPort(preferV4(ips), port), nil
 }
 
-// No authentication and CONNECT only: no consumer of this command uses BIND or
-// UDP ASSOCIATE.
-func socksHandshake(rw io.ReadWriter) (string, error) {
+// socksHandshake 读掉握手，返回命令与目标地址。
+//
+// 0.2.98 起同时接受 CONNECT 与 UDP ASSOCIATE：WARP 模式 + OpenVPN 出口的
+// 节点绝大多数是 udp 传输，只支持 CONNECT 等于把它们全挡在门外
+// （见 socks_udp.go 的文件头）。
+func socksHandshake(rw io.ReadWriter) (cmd byte, target string, err error) {
 	head := make([]byte, 2)
-	if _, err := io.ReadFull(rw, head); err != nil {
-		return "", err
+	if _, err = io.ReadFull(rw, head); err != nil {
+		return 0, "", err
 	}
 	if head[0] != socksVersion {
-		return "", fmt.Errorf("socks version %d", head[0])
+		return 0, "", fmt.Errorf("socks version %d", head[0])
 	}
-	if _, err := io.ReadFull(rw, make([]byte, head[1])); err != nil {
-		return "", err
+	if _, err = io.ReadFull(rw, make([]byte, head[1])); err != nil {
+		return 0, "", err
 	}
-	if _, err := rw.Write([]byte{socksVersion, socksNoAuth}); err != nil {
-		return "", err
+	if _, err = rw.Write([]byte{socksVersion, socksNoAuth}); err != nil {
+		return 0, "", err
 	}
 
 	req := make([]byte, 4)
-	if _, err := io.ReadFull(rw, req); err != nil {
-		return "", err
+	if _, err = io.ReadFull(rw, req); err != nil {
+		return 0, "", err
 	}
 	if req[0] != socksVersion {
-		return "", fmt.Errorf("socks version %d", req[0])
+		return 0, "", fmt.Errorf("socks version %d", req[0])
 	}
-	if req[1] != socksConnect {
-		socksReply(rw, socksBadCmd)
-		return "", fmt.Errorf("socks command %d is not CONNECT", req[1])
+	cmd = req[1]
+	if cmd != socksConnect && cmd != socksUDPAssociate {
+		_ = socksReply(rw, socksBadCmd)
+		return 0, "", fmt.Errorf("socks command %d is not supported", cmd)
 	}
 
-	host, err := socksAddr(rw, req[3])
-	if err != nil {
-		return "", err
+	host, aerr := socksAddr(rw, req[3])
+	if aerr != nil {
+		return 0, "", aerr
 	}
 	port := make([]byte, socksPortSize)
-	if _, err := io.ReadFull(rw, port); err != nil {
-		return "", err
+	if _, err = io.ReadFull(rw, port); err != nil {
+		return 0, "", err
 	}
-	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port)))), nil
+	return cmd, net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port)))), nil
 }
 
 func socksAddr(r io.Reader, atyp byte) (string, error) {

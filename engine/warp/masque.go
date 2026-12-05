@@ -1329,13 +1329,13 @@ func dialMasque(ctx context.Context, o Options) (*Session, error) {
 		}
 		o.report(fmt.Sprintf("%s 已建立 CONNECT-IP，验证出口…", endpoint))
 		start := time.Now()
-		body, passed := egressProbe(ctx, tn, o.VerifyTimeout)
+		body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
 		if !passed {
-			lastErr = fmt.Errorf("%s 连上但数据面不通", endpoint)
-			o.report(fmt.Sprintf("%s 数据面不通，换下一个", endpoint))
+			lastErr = fmt.Errorf("%s 连上但数据面不通（%s）", endpoint, why)
+			o.report(fmt.Sprintf("%s 数据面不通（%s），换下一个", endpoint, why))
 			continue
 		}
-		s := &Session{tn: tn, Endpoint: endpoint, RTT: time.Since(start)}
+		s := &Session{tn: tn, UnderlayProto: o.Proto, Endpoint: endpoint, RTT: time.Since(start)}
 		s.applyMeta(body)
 		if s.ExitIP == "" && s.Country == "" {
 			o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")

@@ -38,6 +38,28 @@ object NodeProbeStore {
     const val DEAD_SKIP_MS = 30 * 60 * 1000L
 
     /**
+     * 存储键里必须带**链路类型**。
+     *
+     * 2026-11-29 真机：WARP 模式测完 25 个韩国节点，切到订阅模式再测同样 25 个，
+     * 界面上还显示上一轮 WARP 的数字。原因是记录只按 node id 存，而两轮结果
+     * 是**两条不同链路**量出来的：
+     *
+     *	WARP 模式     客户端 → WARP 上游（masque） → 韩国节点
+     *	订阅模式      客户端 → 订阅前置（SG-vless） → 韩国节点
+     *
+     * 同一节点在两者的吞吐差一个数量级（日志：kr-14.54.110.94 在 WARP 下
+     * ≈239 KB/s、在订阅前置下 ≈129 KB/s；而有的节点反过来）。混存的结果是
+     * 「列表里的速度和你实际要走的链路对不上」—— 用户据此挑「最快的那个」，
+     * 挑到的却是另一条链路里的最快。
+     *
+     * 所以键改成 `链路|ip:port`，两种模式各存各的：
+     *  - 排序只在同一链路内比较（同链路的数据才可比）；
+     *  - 界面显示当前链路的那一份，不再串味。
+     */
+    fun keyOf(subMode: Boolean, nodeId: String): String =
+        (if (subMode) "sub|" else "warp|") + nodeId
+
+    /**
      * 一条探测记录：[ms] 握手耗时（失败时是超时时间，只用于展示），[ok] 是否握手成功，
      * [bps] 是**这一次探测**测到的下载速度（0 = 握手成功但没测出速度）。
      *
@@ -47,19 +69,64 @@ object NodeProbeStore {
      */
     data class Probe(val ms: Int, val ok: Boolean, val bps: Long = 0, val at: Long = 0)
 
-    fun snapshot(ctx: Context): Map<String, Probe> {
+    /**
+     * 读**当前链路**的探测结果。
+     *
+     * [subMode] 必须和调用方实际所处的模式一致：WARP 模式与订阅模式的记录
+     * 存在不同的键下（见 [keyOf]），混读会让列表显示另一条链路的速度。
+     */
+    fun snapshot(ctx: Context, subMode: Boolean): Map<String, Probe> {
         val now = System.currentTimeMillis()
+        val prefix = if (subMode) "sub|" else "warp|"
         val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
         val out = HashMap<String, Probe>(prefs.all.size)
-        for ((id, raw) in prefs.all) {
+        for ((rawKey, raw) in prefs.all) {
+            // 老记录（0.2.87 及以前）没有链路前缀：它们是在「当时的模式」下量的，
+            // 但当时没记下是哪种。按 WARP 处理 —— 它是默认模式，且历史上绝大多数
+            // 测试都在 WARP 模式下做过。订阅模式下会读不到，等于「未测」，
+            // 这比张冠李戴安全。
+            val key = when {
+                rawKey.startsWith("sub|") || rawKey.startsWith("warp|") -> rawKey
+                else -> "warp|" + rawKey
+            }
+            if (!key.startsWith(prefix)) continue
             val p = parse(raw) ?: continue
-            if (now - p.at < TTL_MS) out[id] = p
+            if (now - p.at < TTL_MS) out[key.removePrefix(prefix)] = p
         }
         return out
     }
 
+    /**
+     * 清空**当前链路**的探测记录，返回清掉多少条（0.2.100）。
+     *
+     * 什么时候调：刷新节点列表成功之后。
+     *
+     * 为什么必须清：这些记录是**按节点 id** 存盘的，而刷新出来的还是同一批
+     * 节点（id 由 ip:port 组成，VPN Gate 的节点集合变化很慢）。于是刷新之后
+     * 旧的延迟/速度又被贴回列表上 —— 用户看到的是「刷新了，但每个国家还是
+     * 上一轮的延迟和速度」，排序也仍然按旧数据。
+     *
+     * 用户的预期是「刷新 = 重新来过」：延迟要清、排序回到默认。
+     * 真机反馈（2026-12-02）：两种模式、两种出口都复现。
+     */
+    fun clear(ctx: Context, subMode: Boolean): Int {
+        val prefix = if (subMode) "sub|" else "warp|"
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        val ed = prefs.edit()
+        var n = 0
+        for (k in prefs.all.keys) {
+            // 老记录没有链路前缀，按 WARP 处理（与 snapshot 同一套规则）。
+            val key = if (k.startsWith("sub|") || k.startsWith("warp|")) k else "warp|$k"
+            if (!key.startsWith(prefix)) continue
+            ed.remove(k)
+            n++
+        }
+        if (n > 0) ed.apply()
+        return n
+    }
+
     /** 记一批探测结果（引擎返回什么就记什么）。 */
-    fun rememberAll(ctx: Context, results: List<Pair<String, Probe>>) {
+    fun rememberAll(ctx: Context, subMode: Boolean, results: List<Pair<String, Probe>>) {
         if (results.isEmpty()) return
         val now = System.currentTimeMillis()
         val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -70,19 +137,19 @@ object NodeProbeStore {
         }
         for ((id, p) in results) {
             if (id.isEmpty()) continue
-            ed.putString(id, "${p.ms}|${if (p.ok) 1 else 0}|${p.bps}|${p.at}")
+            ed.putString(keyOf(subMode, id), "${p.ms}|${if (p.ok) 1 else 0}|${p.bps}|${p.at}")
         }
         ed.apply()
     }
 
     /**
-     * 这个节点是否「刚测出握手失败」。
+     * 这个节点是否「刚测出握手失败」（只看当前链路）。
      *
      * 只有 30 分钟内的失败才算数：握手失败可能是节点临时抽风或上游抖动，
      * 记 6 小时等于永久拉黑一批本来会好的节点。
      */
-    fun isDead(ctx: Context, id: String): Boolean {
-        val p = snapshot(ctx)[id] ?: return false
+    fun isDead(ctx: Context, subMode: Boolean, id: String): Boolean {
+        val p = snapshot(ctx, subMode)[id] ?: return false
         return !p.ok && System.currentTimeMillis() - p.at < DEAD_SKIP_MS
     }
 
@@ -171,6 +238,20 @@ object NodeSpeedStore {
         }
         ed.putString(id, "$bps|$now")
         ed.apply()
+    }
+
+    /**
+     * 清空「上一次连上它时的出口速度」记忆，返回清掉多少条（0.2.100）。
+     *
+     * 与 NodeProbeStore.clear 同时调用（刷新节点列表之后）：这份记忆参与
+     * **排序**（快/慢分档），不清的话刷新完仍然按旧速度排序，与「刷新 = 重新
+     * 来过」的预期相反。
+     */
+    fun clear(ctx: Context): Int {
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        val n = prefs.all.size
+        if (n > 0) prefs.edit().clear().apply()
+        return n
     }
 
     /** 「≈1.2 MB/s」/「≈14 KB/s」，给日志用。 */

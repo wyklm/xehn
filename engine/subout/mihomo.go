@@ -17,10 +17,24 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
+	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 )
+
+// SetSocketHook 注册（或传入 nil 清空）mihomo 内核底层创建非回环出站 socket 的保护钩子
+// （在 Android 上接入 VpnService.protect），使内置 wireguard 等出站在进程不被排除出 VPN 时
+// 也能安全绕开系统 tun，不再「自己抓自己」。
+func SetSocketHook(fn func(network, address string, c syscall.RawConn) error) {
+	if fn == nil {
+		dialer.DefaultSocketHook = nil
+		return
+	}
+	dialer.DefaultSocketHook = dialer.SocketControl(fn)
+}
 
 var (
 	mu      sync.Mutex
@@ -65,7 +79,13 @@ func Start(yamlText string) error {
 	if err != nil {
 		return fmt.Errorf("配置解析失败: %w", err)
 	}
-	executor.ApplyConfig(cfg, true)
+	// **必须用 hub.ApplyConfig，不能用 executor.ApplyConfig**（2026-11-21 真机根因）：
+	// executor 的版本注释写明 "dispatch configure to all parts **without
+	// ExternalController**" —— 它不启动 REST 控制器，于是 /proxies/{name}/delay、
+	// /group/{name}/delay 全部 connection refused。表现就是节点延迟测试
+	// 0 个响应（日志里也永远没有 `RESTful API listening` 那一行）。
+	// hub.ApplyConfig = applyRoute（route.ReCreateServer，启动 API）+ executor.ApplyConfig。
+	hub.ApplyConfig(cfg)
 	running = true
 	return nil
 }

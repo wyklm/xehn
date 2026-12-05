@@ -77,7 +77,7 @@ func CreateNetTUNBuffered(localAddresses, dnsServers []netip.Addr, mtu, maxBuffe
 		// incomingPacket 带缓冲：下行突发时 wireguard-go 的收包协程一次只取一个包，
 		// 无缓冲 channel 会让 gVisor 的 notify 协程逐包等它，来不及消费就整段丢包。
 		// 64 个包（≈ 80 KB）足够吸收一次突发，又不占内存。
-		incomingPacket: make(chan *buffer.View, 256),
+		incomingPacket: make(chan *buffer.View, 512),
 		dnsServers:     dnsServers,
 		mtu:            mtu,
 	}
@@ -323,6 +323,51 @@ func (net *Net) DialUDP(laddr, raddr *net.UDPAddr) (*gonet.UDPConn, error) {
 
 func (net *Net) ListenUDP(laddr *net.UDPAddr) (*gonet.UDPConn, error) {
 	return net.DialUDP(laddr, nil)
+}
+
+// DialUDPContext 按 "host:port" 拨一个 UDP 连接（net.Conn 形态，可 Read/Write）。
+//
+// 给 SOCKS5 的 UDP ASSOCIATE 用（见 warp/socks_udp.go）：客户端数据报的
+// 目标可能写成域名，必须在**隧道内**解析 —— 宿主解析器给回的地址只保证
+// 隧道外可达，经隧道发出去会石沉大海。
+//
+// 这里优先取 v4：netstack 会按地址顺序逐个试、各自分掉一部分 deadline，
+// 一个不通的 v6 答案会吃掉 v4 需要的预算。
+func (n *Net) DialUDPContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, fmt.Errorf("udp 目标端口 %q: %w", portStr, err)
+	}
+	var ip netip.Addr
+	if a, perr := netip.ParseAddr(host); perr == nil {
+		ip = a
+	} else {
+		ips, lerr := n.LookupContextHost(ctx, host)
+		if lerr != nil {
+			return nil, fmt.Errorf("隧道内解析 %s 失败: %w", host, lerr)
+		}
+		picked := ""
+		for _, s := range ips {
+			if a, aerr := netip.ParseAddr(s); aerr == nil && a.Unmap().Is4() {
+				picked = s
+				break
+			}
+		}
+		if picked == "" && len(ips) > 0 {
+			picked = ips[0]
+		}
+		if picked == "" {
+			return nil, fmt.Errorf("%s 没有解析结果", host)
+		}
+		if ip, err = netip.ParseAddr(picked); err != nil {
+			return nil, err
+		}
+	}
+	return n.DialUDPAddrPort(netip.AddrPort{}, netip.AddrPortFrom(ip.Unmap(), uint16(port)))
 }
 
 type PingConn struct {
